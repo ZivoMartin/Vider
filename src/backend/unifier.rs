@@ -5,10 +5,9 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{broadcast, mpsc},
-    time::sleep,
-};
+use tokio::{sync::Mutex, time::sleep};
+
+use crate::hub::{self, Hub};
 
 type NodeId = u64;
 
@@ -26,17 +25,16 @@ struct Frame {
     n: u32,
 }
 
-pub async fn frame_unifier(
-    mut frame_receiver: mpsc::Receiver<Vec<u8>>,
-    frame_forwarder: broadcast::Sender<Arc<Vec<u8>>>,
-) -> Result<u32> {
+pub async fn frame_unifier(hub: Arc<Mutex<Hub>>) -> Result<u32> {
     let mut completed = 0;
     let mut map = HashMap::<usize, Vec<Frame>>::new();
     let mut cursor = FIRST_FRAME;
+    let mut frame_receiver = hub.lock().await.subscribe(&hub::FROM_STREAMER, 100);
+
     loop {
         match frame_receiver.recv().await {
             Some(frame) => {
-                let s = String::from_utf8(frame)
+                let s = String::from_utf8(frame.as_ref().to_vec())
                     .context("Payload contains some non-ut8 characters.")?;
 
                 let Ok(frame) = serde_json::from_str::<Frame>(&s) else {
@@ -73,7 +71,11 @@ pub async fn frame_unifier(
                         }
                     }
 
-                    if let Err(e) = frame_forwarder.send(Arc::new(unified)) {
+                    if let Err(e) = hub
+                        .lock()
+                        .await
+                        .clone_send(Arc::new(unified), &hub::FROM_BACKEND)
+                    {
                         eprintln!("Failed to forward frame: {e}")
                     };
 

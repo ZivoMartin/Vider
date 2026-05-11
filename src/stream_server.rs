@@ -1,60 +1,46 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
     select,
-    sync::mpsc,
+    sync::Mutex,
     task::JoinSet,
 };
 
-#[derive(Deserialize, Serialize)]
-struct FrameHeader {
-    length: u64,
-}
+use crate::hub::{self, Hub};
 
-impl FrameHeader {
-    fn serialized_length() -> Result<usize> {
-        Ok(serde_json::to_string(&FrameHeader { length: 0 })
-            .context("Failed to measure header length, failed to serialize.")?
-            .as_bytes()
-            .len())
-    }
-}
+const FRAME_HEADER_LENGTH: usize = std::mem::size_of::<u64>();
 
-async fn streaming_job(mut stream: TcpStream, frame_sender: mpsc::Sender<Vec<u8>>) -> Result<()> {
-    let serialized_length = FrameHeader::serialized_length()?;
-
+async fn streaming_job(mut stream: TcpStream, hub: Arc<Mutex<Hub>>) -> Result<()> {
     loop {
-        let mut header_payload = vec![0; serialized_length];
+        let mut header = [0; FRAME_HEADER_LENGTH];
 
-        if stream.read_exact(&mut header_payload).await.is_err() {
+        if stream.read_exact(&mut header).await.is_err() {
             break;
         }
+        let length = u64::from_be_bytes(header);
 
-        let header_s = String::from_utf8(header_payload)
-            .context("Frame header payload contains non-UT8 characters")?;
-        let header = serde_json::from_str::<FrameHeader>(&header_s)
-            .with_context(|| format!("Failed to deserialize frame header from {header_s}"))?;
-
-        let mut frame = vec![0; header.length as usize];
+        let mut frame = vec![0; length as usize];
         if let Err(e) = stream.read_exact(&mut frame).await {
             eprintln!("Failed to read full frame: {e}");
             continue;
         };
 
-        if let Err(e) = frame_sender.send(frame).await {
-            eprintln!("Failed to send a frame to the frame_receiver: {e}.")
+        if let Err(e) = hub
+            .lock()
+            .await
+            .clone_send(Arc::new(frame), &hub::FROM_STREAMER)
+        {
+            eprintln!("Failed to publish a frame from the streamer: {e}.")
         };
     }
 
     Ok(())
 }
 
-pub async fn stream_server(
-    frame_sender: mpsc::Sender<Vec<u8>>,
-    stream_server_addr: String,
-) -> Result<()> {
+pub async fn stream_server(hub: Arc<Mutex<Hub>>, stream_server_addr: String) -> Result<()> {
     println!("Starting the server..");
 
     let listener = TcpListener::bind(&stream_server_addr)
@@ -73,9 +59,9 @@ pub async fn stream_server(
 
                 println!("Server: New connection from {address}");
 
-                let frame_sender = frame_sender.clone();
+                let hub = hub.clone();
                 jobs.spawn(async move {
-                    if let Err(e) = streaming_job(stream, frame_sender).await {
+                    if let Err(e) = streaming_job(stream, hub).await {
                         eprintln!("{e}")
                     }
                 });

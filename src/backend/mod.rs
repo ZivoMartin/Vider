@@ -1,12 +1,9 @@
 use std::{str::FromStr, sync::Arc};
 
 use anyhow::{Result, bail};
-use tokio::sync::{
-    broadcast,
-    mpsc::{self},
-};
+use tokio::sync::Mutex;
 
-use crate::backend::unifier::frame_unifier;
+use crate::{backend::unifier::frame_unifier, hub::Hub};
 
 mod no_backend;
 mod unifier;
@@ -40,16 +37,12 @@ impl FromStr for Backend {
 }
 
 impl Backend {
-    pub async fn start(
-        self,
-        frame_forwarder: broadcast::Sender<Arc<Vec<u8>>>,
-        frame_receiver: mpsc::Receiver<Vec<u8>>,
-    ) -> Result<()> {
+    pub async fn start(self, hub: Arc<Mutex<Hub>>) -> Result<()> {
         match self {
             Self::Unifier => {
-                frame_unifier(frame_receiver, frame_forwarder).await?;
+                frame_unifier(hub).await?;
             }
-            Self::NoBackend => no_backend(frame_receiver, frame_forwarder).await?,
+            Self::NoBackend => no_backend(hub).await?,
         };
         Ok(())
     }
