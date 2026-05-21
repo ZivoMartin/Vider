@@ -2,7 +2,26 @@ use std::sync::Arc;
 
 use notifier_hub::notifier::NotifierHub;
 
-pub type Hub = NotifierHub<Arc<Vec<u8>>, &'static str>;
+use crate::{backend::Backend, servers::ConnectionId};
 
-pub const FROM_BACKEND: &'static str = "backend";
-pub const FROM_STREAMER: &'static str = "streamer";
+#[derive(Clone, Debug, Copy, Hash, PartialEq, Eq)]
+pub enum ChannelId {
+    FromBackend,
+    FromStreamer(Backend, ConnectionId),
+    NewConnection(Backend),
+    BackendReady(Backend),
+}
+
+#[derive(Debug, Clone)]
+pub enum Notif {
+    Packet(Vec<u8>, ConnectionId),
+    SharedFrame {
+        frame: Arc<Vec<u8>>,
+        id: ConnectionId,
+        dims: (usize, usize),
+    },
+    NewConnection(ConnectionId),
+    BackendReady(Backend),
+}
+
+pub type Hub = NotifierHub<Notif, ChannelId>;

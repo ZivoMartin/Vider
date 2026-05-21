@@ -1,93 +1,179 @@
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use anyhow::{Context, Result};
+use futures_util::future::select_all;
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     sync::Arc,
     time::Duration,
 };
 use tokio::{sync::Mutex, time::sleep};
+use tracing::{debug, error, info, warn};
 
-use crate::hub::{self, Hub};
-
-type NodeId = u64;
+use crate::{
+    backend::{
+        Backend,
+        utils::{decode_jpg, decode_packet},
+    },
+    hub::{ChannelId, Hub, Notif},
+};
 
 const FIRST_FRAME: usize = 1;
 const FPS: u64 = 60;
-const RGBA_HEADER_LEN: usize = size_of::<usize>() * 2;
 
-#[derive(Deserialize)]
-#[allow(dead_code)]
-struct Frame {
-    dims: (usize, usize),
-    frame: Vec<u8>,
+struct Header {
     id: usize,
-    node: NodeId,
-    n: u32,
+    n: usize,
+}
+
+const HEADER_LENGTH: usize = std::mem::size_of::<u32>() * 2;
+impl From<[u8; HEADER_LENGTH]> for Header {
+    fn from(value: [u8; HEADER_LENGTH]) -> Self {
+        Self {
+            id: u32::from_be_bytes(value[0..4].try_into().unwrap()) as usize,
+            n: u32::from_be_bytes(value[4..8].try_into().unwrap()) as usize,
+        }
+    }
 }
 
 pub async fn frame_unifier(hub: Arc<Mutex<Hub>>) -> Result<u32> {
+    let backend = Backend::Unifier;
     let mut completed = 0;
-    let mut map = HashMap::<usize, Vec<Frame>>::new();
+    let mut map = HashMap::<usize, Vec<_>>::new();
     let mut cursor = FIRST_FRAME;
-    let mut frame_receiver = hub.lock().await.subscribe(&hub::FROM_STREAMER, 100);
+    let mut receivers = vec![
+        hub.lock()
+            .await
+            .subscribe(&ChannelId::NewConnection(backend), 100),
+    ];
+    let mut messages = VecDeque::new();
+
+    backend
+        .notif_ready(hub.clone())
+        .await
+        .context("Failed to notify backend readiness")?;
 
     loop {
-        match frame_receiver.recv().await {
-            Some(frame) => {
-                let s = String::from_utf8(frame.as_ref().to_vec())
-                    .context("Payload contains some non-ut8 characters.")?;
+        for receiver in receivers.iter_mut() {
+            if let Ok(message) = receiver.try_recv() {
+                messages.push_back(message);
+            }
+        }
 
-                let Ok(frame) = serde_json::from_str::<Frame>(&s) else {
-                    bail!("Failed to deserialize the frame from: {s}")
-                };
+        if messages.is_empty() {
+            let futures = receivers
+                .iter_mut()
+                .map(|receiver| Box::pin(receiver.recv()))
+                .collect::<Vec<_>>();
 
-                let n = frame.n;
+            let (message, _, _) = select_all(futures).await;
 
-                match map.entry(frame.id) {
-                    Entry::Occupied(mut entry) => {
-                        entry.get_mut().push(frame);
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(vec![frame]);
-                    }
+            match message {
+                Some(message) => messages.push_back(message),
+                None => break,
+            }
+        }
+
+        match messages.pop_front() {
+            Some(notif) => match notif {
+                Notif::NewConnection(id) => {
+                    info!("Registering new streamer connection {id} in frame unifier");
+
+                    receivers.push(
+                        hub.lock()
+                            .await
+                            .subscribe(&ChannelId::FromStreamer(backend, id), 100),
+                    );
                 }
 
-                let old_cursor = cursor;
-                while let Some(frames) = map.get_mut(&cursor)
-                    && frames.len() == n as usize
-                {
-                    println!("Frame {cursor} is ready");
-                    cursor += 1;
-                    let Frame {
-                        frame: mut unified, ..
-                    } = frames.pop().context("Frame buffer is empty.")?;
+                Notif::Packet(packet_bytes, cid) => {
+                    let (header, frame) = match decode_packet::<Header, HEADER_LENGTH>(packet_bytes)
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("{e}");
+                            continue;
+                        }
+                    };
 
-                    for f in frames {
-                        for i in RGBA_HEADER_LEN..unified.len() {
-                            if unified[i] != f.frame[i] && f.frame[i] == 0 {
-                                completed += 1;
-                            }
-                            unified[i] |= f.frame[i]
+                    let (frame, width, height) = decode_jpg(frame);
+
+                    let frame = Arc::new(frame);
+                    let n = header.n;
+
+                    {
+                        // Publishing for the solo video
+                        let notif = Notif::SharedFrame {
+                            frame: frame.clone(),
+                            id: (cid + 1) as u64,
+                            dims: (width, height),
+                        };
+
+                        let _ = hub.lock().await.clone_send(notif, &ChannelId::FromBackend);
+                    }
+
+                    match map.entry(header.id) {
+                        Entry::Occupied(mut entry) => {
+                            entry.get_mut().push((width, height, frame));
+                        }
+
+                        Entry::Vacant(entry) => {
+                            entry.insert(vec![(width, height, frame)]);
                         }
                     }
 
-                    if let Err(e) = hub
-                        .lock()
-                        .await
-                        .clone_send(Arc::new(unified), &hub::FROM_BACKEND)
+                    let old_cursor = cursor;
+
+                    // Frames are merged only once all expected fragments have been received.
+                    while let Some(frames) = map.get_mut(&cursor)
+                        && frames.len() == n
                     {
-                        eprintln!("Failed to forward frame: {e}")
-                    };
+                        info!("Frame {cursor} is ready for unification");
 
-                    sleep(Duration::from_millis(1000 / FPS)).await;
+                        cursor += 1;
+
+                        let (width, height, first) = frames
+                            .pop()
+                            .context("Frame fragment buffer is unexpectedly empty")?;
+                        let mut unified = first.as_ref().to_owned();
+
+                        for (_, _, frame) in frames {
+                            for i in 0..unified.len() {
+                                if unified[i] != frame[i] && frame[i] == 0 {
+                                    completed += 1;
+                                }
+
+                                unified[i] |= frame[i];
+                            }
+                        }
+
+                        let notif = Notif::SharedFrame {
+                            frame: Arc::new(unified),
+                            id: 0,
+                            dims: (width, height),
+                        };
+
+                        let _ = hub.lock().await.clone_send(notif, &ChannelId::FromBackend);
+
+                        debug!("Published unified frame {}", cursor - 1);
+
+                        sleep(Duration::from_millis(1000 / FPS)).await;
+                    }
+
+                    for finished in old_cursor..cursor {
+                        map.remove(&finished);
+                    }
                 }
 
-                for finished in old_cursor..cursor {
-                    map.remove(&finished);
+                _ => {
+                    warn!("Received unexpected notification type in frame unifier");
                 }
+            },
+
+            None => {
+                error!("Internal message queue was unexpectedly empty");
+                break;
             }
-            None => break,
         }
     }
+
     Ok(completed)
 }

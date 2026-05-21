@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>Vider</title>
+
+    <style>
+      body {
+          margin: 0;
+          background: #111;
+          display: flex;
+          justify-content: center;
+          align-items: center;
+          height: 100vh;
+          overflow: hidden;
+          font-family: monospace;
+      }
+
+      canvas {
+          image-rendering: pixelated;
+          border: 1px solid #444;
+      }
+
+      .overlay {
+          position: absolute;
+          top: 10px;
+          left: 10px;
+          color: white;
+      }
+    </style>
+  </head>
+
+  <body>
+    <div class="overlay">
+      ← / → to change frame
+    </div>
+
+    <canvas id="canvas"></canvas>
+
+    <script>
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d");
+
+      let currentId = null;
+      let maxId = 0;
+
+      const ws = new WebSocket("ws://localhost:3333");
+      ws.binaryType = "arraybuffer";
+
+      window.addEventListener("keydown", (e) => {
+          if (maxId === 0) {
+              return;
+          }
+
+          if (currentId === null) {
+              currentId = 0;
+          }
+
+          if (e.key === "ArrowLeft") {
+              currentId--;
+
+              if (currentId < 0) {
+                  currentId = maxId;
+              }
+
+              console.log("Current frame:", currentId);
+          }
+
+          else if (e.key === "ArrowRight") {
+              currentId = (currentId + 1) % (maxId + 1);
+
+              console.log("Current frame:", currentId);
+          }
+      });
+
+      ws.onopen = () => {
+          console.log("Connected to stream");
+      };
+
+      ws.onmessage = (event) => {
+          console.log("new frame");
+
+          const buffer = event.data;
+          const view = new DataView(buffer);
+
+          /*
+            Binary layout:
+
+            offset 0  -> frame id (u64)
+            offset 8   -> width  (u64)
+            offset 16   -> height (u64)
+            offset 24  -> RGBA pixels
+          */
+
+          const id = Number(view.getBigUint64(0, true));
+          const width = Number(view.getBigUint64(8, true));
+          const height = Number(view.getBigUint64(16, true));
+
+          if (id > maxId) {
+              maxId = id;
+          }
+
+          if (currentId === null) {
+              currentId = id;
+          }
+
+          if (id !== currentId) {
+              return;
+          }
+
+          const pixelData = new Uint8ClampedArray(buffer, 24);
+
+          // Resize canvas if necessary
+          if (canvas.width !== width || canvas.height !== height) {
+              canvas.width = width;
+              canvas.height = height;
+          }
+
+          const imageData = new ImageData(pixelData, width, height);
+
+          ctx.putImageData(imageData, 0, 0);
+      };
+
+      ws.onclose = () => {
+          console.log("Disconnected");
+      };
+
+      ws.onerror = (err) => {
+          console.error("WebSocket error:", err);
+      };
+    </script>
+  </body>
+</html>
